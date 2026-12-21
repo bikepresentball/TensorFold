@@ -142,7 +142,7 @@ pub const Engine = struct {
             .mlp_gate = try e.allocBuf(rows * inter * elem),
             .mlp_up = try e.allocBuf(rows * inter * elem),
             .mlp_act = try e.allocBuf(rows * inter * elem),
-            .logits = try e.allocBuf(logit_rows * cfg.vocab * @sizeOf(f32)),
+            .logits = try e.allocBuf(if (cfg.tp.rank == 0) logit_rows * cfg.vocab * @sizeOf(f32) else 0),
             .pick_tokens = try e.allocBuf(logit_rows * @sizeOf(u32)),
             .pick_nonfinite = try e.allocBuf(logit_rows * @sizeOf(u32)),
         };
@@ -234,7 +234,12 @@ pub const Engine = struct {
         }
         if (total_rows > e.max_batch_rows) return error.BadWindow;
         if (emit_count > e.max_logit_rows or emit_from > total_rows or emit_count > total_rows - emit_from) return error.BadWindow;
+        if (e.nv.tp) |t| return nv_fwd.stepped(e, t, chains, total_rows, emit_from, emit_count);
+        return e.pass(chains, total_rows, emit_from, emit_count);
+    }
 
+    /// The pass forwardChains checked (at --tp, after rank 0's step): ids and positions up, then the layers.
+    pub fn pass(e: *Engine, chains: []const Chain, total_rows: usize, emit_from: usize, emit_count: usize) !void {
         const host_ids = e.host_ids[0..total_rows];
         const host_pos = e.host_pos[0..total_rows];
         var cursor: usize = 0;
@@ -271,12 +276,7 @@ pub const Engine = struct {
         try e.runLayers(chains, total_rows, emit_from, emit_count, write_taps);
     }
 
-    /// forwardChains over prompt rows: NVFP4 takes its prompt GEMM, so a row's bits never depend on the chunk cut.
-    pub fn forwardPrompt(e: *Engine, chains: []const Chain, emit_from: usize, emit_count: usize) !void {
-        e.prompt_pass = true;
-        defer e.prompt_pass = false;
-        return e.forwardChains(chains, emit_from, emit_count);
-    }
+    pub const forwardPrompt = nv_fwd.forwardPrompt;
 
     fn runSingleSlotLayers(e: *Engine, slot: usize, total_rows: usize, emit_from: usize, emit_count: usize, write_taps: bool) !void {
         const dummy_chain = [_]Chain{.{ .slot = slot, .p0 = 0, .tokens = e.host_ids[0..total_rows] }};

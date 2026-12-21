@@ -109,7 +109,8 @@ fn nvfp4TextBytes(cfg: *const Config) !u64 {
     const kv_dim = try std.math.mul(u64, cfg.kv_heads, cfg.head_dim);
     const inter: u64 = cfg.intermediate;
     const embed = try std.math.mul(u64, cfg.vocab, h / 2 + h / cfg_mod.nvfp4_group_size);
-    const top = try std.math.add(u64, try std.math.add(u64, embed, try nvfp4MatrixBytes(cfg.vocab, h)), h * 2);
+    const head: u64 = if (cfg.tp.rank == 0) try nvfp4MatrixBytes(cfg.vocab, h) else 0; // rank 0's alone at --tp
+    const top = try std.math.add(u64, try std.math.add(u64, embed, head), h * 2);
     var per: u64 = h * 2 * 4;
     per = try std.math.add(u64, per, 2 * try nvfp4MatrixBytes(q_dim, h) + 2 * try nvfp4MatrixBytes(kv_dim, h));
     per = try std.math.add(u64, per, try nvfp4MatrixBytes(h, q_dim) + try nvfp4MatrixBytes(h, inter));
@@ -233,9 +234,9 @@ pub fn scratchBytes(cfg: *const Config, max_batch_rows: usize) !u64 {
     const q_gate_attn = try std.math.mul(u64, try std.math.mul(u64, rows, q_dim), try std.math.mul(u64, elem, 3));
     const kv_proj = try std.math.mul(u64, try std.math.mul(u64, rows, kv_dim), try std.math.mul(u64, elem, 2));
     const mlp_bufs = try std.math.mul(u64, try std.math.mul(u64, rows, inter), try std.math.mul(u64, elem, 3));
-    const logits_rows: u64 = @min(rows, max_logit_rows);
+    const logits_rows: u64 = if (cfg.tp.rank == 0) @min(rows, max_logit_rows) else 0; // rank 0 holds the lm_head
     const logits_f32 = try std.math.mul(u64, try std.math.mul(u64, logits_rows, cfg.vocab), 4);
-    const picks = try std.math.mul(u64, logits_rows, 8);
+    const picks = try std.math.mul(u64, @min(rows, max_logit_rows), 8);
     var sum: u64 = 0;
     for ([_]u64{ meta, res_f32, normed, sublayer, q_gate_attn, kv_proj, mlp_bufs, logits_f32, picks }) |part| {
         sum = try std.math.add(u64, sum, try alignUpChecked(part, kv_align));
