@@ -27,5 +27,6 @@ test {
     _ = @import("cuda_tp_test.zig");
     _ = @import("cuda_tp_ranks.zig");
     _ = @import("cuda_tp.zig");
+    _ = @import("cuda_kept_test.zig");
 }
 pub const tree = @import("cuda_tree.zig");
