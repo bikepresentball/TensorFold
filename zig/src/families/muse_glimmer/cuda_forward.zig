@@ -299,8 +299,9 @@ pub const Engine = struct {
         const cfg = &e.w.config;
         const dt = cfg.dtype;
         const sm_scale: f32 = cfg.smScaleF32();
+        // NVFP4: prompt rows take one split and decode windows decode's splits, so chunk cuts and drafts keep bits
         if (e.q4_ops) |q4_ops| {
-            if (rows > 128) {
+            if (rows > 128 or (e.prompt_pass and e.nv.ops != null)) {
                 if (dt == .bf16) {
                     try q4_ops.launchGqaFlashMma(e.s, rows, q_ptr, k_cache, v_cache, g_ptr, a_ptr, p_ptr, 0, 0, 0, @intCast(cfg.heads), @intCast(cfg.kv_heads), kv_slots, ring_win, 1, sm_scale);
                 } else {
@@ -309,7 +310,7 @@ pub const Engine = struct {
                 return;
             }
             if (e.sc.part_o != 0) {
-                const splits: u32 = if (rows <= 16)
+                const splits: u32 = if (rows <= 16 or e.nv.ops != null)
                     (if (is_full) splitkv_global_splits else splitkv_sliding_splits)
                 else if (rows <= 32)
                     8
