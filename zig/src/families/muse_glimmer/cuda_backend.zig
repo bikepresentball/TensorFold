@@ -282,7 +282,7 @@ pub const MuseGlimmer = struct {
         const done = end == p.len;
         const take = end - at;
         x.invalidateSlot(l.slot);
-        try x.engine.forwardChains(
+        try x.engine.forwardPrompt(
             &.{.{ .slot = l.slot, .p0 = @intCast(at), .tokens = p[at..end] }},
             if (done) take - 1 else 0,
             @intFromBool(done),

@@ -13,6 +13,7 @@ pub const Key = struct {
     has_cvec: bool,
     combined_draft: bool = false,
     is_tree: bool = false,
+    prompt: bool = false,
 };
 
 const Entry = struct {

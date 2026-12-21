@@ -12,6 +12,7 @@ const cvec_mod = @import("cuda_cvec.zig");
 const df2_mod = @import("cuda_dflash2.zig");
 const graph_mod = @import("cuda_graph.zig");
 const q4_fwd = @import("cuda_q4_forward.zig");
+const nv_fwd = @import("cuda_nvfp4_forward.zig");
 const tree_mod = @import("cuda_tree.zig");
 
 const Config = cfg_mod.Config;
@@ -61,13 +62,15 @@ pub const Scratch = struct {
     kv_layers: u64 = 0,
 };
 
-/// Executes exact BF16/FP16 and native Meta fractional_q4 Muse-Glimmer-1.5-30B prefill, decode, and DFlash-2 verify.
+/// Executes exact BF16/FP16, Meta fractional_q4 and ModelOpt NVFP4 Muse-Glimmer-1.5-30B prefill, decode and verify.
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     d: *const cuda.Driver,
     s: cuda.Stream,
     ops: *const kernels.Ops,
     q4_ops: ?*const q4k.Q4Ops = null,
+    nv: nv_fwd.Nv = .{},
+    prompt_pass: bool = false,
     tree_ops: ?tree_mod.TreeOps = null,
     active_tree: bool = false,
     w: *const weights.Weights,
@@ -193,7 +196,7 @@ pub const Engine = struct {
         e.* = undefined;
     }
 
-    fn allocBuf(e: *Engine, bytes: usize) !u64 {
+    pub fn allocBuf(e: *Engine, bytes: usize) !u64 {
         const len = @max(bytes, 256);
         var b = try DeviceBuffer.alloc(e.d, len);
         errdefer b.free();
@@ -256,6 +259,7 @@ pub const Engine = struct {
                 .emit_count = @intCast(emit_count),
                 .has_taps = write_taps,
                 .has_cvec = e.hasActiveCvec(),
+                .prompt = e.prompt_pass and e.nv.ops != null,
             };
             try e.graphs.run(e.s, key, ctx, struct {
                 fn rec(c: Ctx) !void {
@@ -265,6 +269,13 @@ pub const Engine = struct {
             return;
         }
         try e.runLayers(chains, total_rows, emit_from, emit_count, write_taps);
+    }
+
+    /// forwardChains over prompt rows: NVFP4 takes its prompt GEMM, so a row's bits never depend on the chunk cut.
+    pub fn forwardPrompt(e: *Engine, chains: []const Chain, emit_from: usize, emit_count: usize) !void {
+        e.prompt_pass = true;
+        defer e.prompt_pass = false;
+        return e.forwardChains(chains, emit_from, emit_count);
     }
 
     fn runSingleSlotLayers(e: *Engine, slot: usize, total_rows: usize, emit_from: usize, emit_count: usize, write_taps: bool) !void {
@@ -350,6 +361,7 @@ pub const Engine = struct {
             try q4_fwd.run(e, chains, total_rows, emit_from, emit_count, write_taps);
             return;
         }
+        if (e.w.nvfp4 != null) return nv_fwd.run(e, chains, total_rows, emit_from, emit_count, write_taps);
         try e.runLayersDense(chains, total_rows, emit_from, emit_count, write_taps);
     }
 
@@ -517,7 +529,7 @@ pub const Engine = struct {
         while (at < tokens.len) {
             const take = @min(max_chunk, tokens.len - at);
             const is_last = (at + take == tokens.len);
-            try e.forwardChains(
+            try e.forwardPrompt(
                 &.{.{ .slot = slot, .p0 = start_pos + @as(u64, at), .tokens = tokens[at..][0..take] }},
                 if (is_last) take - 1 else 0,
                 @intFromBool(is_last),
