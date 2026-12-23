@@ -6,6 +6,7 @@ pub const nv = @import("cuda_nvfp4.zig");
 const wts = @import("cuda_weights.zig");
 const layout = @import("cuda_layout.zig");
 const tp = @import("cuda_tp.zig");
+const prefill_plan = @import("cuda_prefill_plan.zig");
 
 const Engine = fwd.Engine;
 const Chain = fwd.Chain;
@@ -79,9 +80,9 @@ fn projMany(e: *const Engine, ops: *const nv.Ops, ws: []const Proj, x: u64, outs
 }
 
 /// Rank 0's step to the others, then the pass; a failure past the step stops every rank, as the others wait in it.
-pub fn stepped(e: *Engine, t: *tp.Link, chains: []const Chain, total_rows: usize, emit_from: usize, emit_count: usize) !void {
+pub fn stepped(e: *Engine, t: *tp.Link, chains: []const Chain, total_rows: usize, emit_from: usize, emit_count: usize, options: prefill_plan.ForwardOptions) !void {
     try t.forward(chains, emit_from, emit_count, e.prompt_pass);
-    return e.pass(chains, total_rows, emit_from, emit_count) catch |err| {
+    return e.pass(chains, total_rows, emit_from, emit_count, options) catch |err| {
         cuda.tp_watch.fatal(@errorName(err));
         return err;
     };
@@ -95,7 +96,7 @@ pub fn forwardPrompt(e: *Engine, chains: []const Chain, emit_from: usize, emit_c
 }
 
 /// One batched NVFP4 pass over `chains`: prompt rows by the prompt GEMM, decode and verify rows by the lane.
-pub fn run(e: *Engine, chains: []const Chain, total_rows: usize, emit_from: usize, emit_count: usize, write_taps: bool) !void {
+pub fn run(e: *Engine, chains: []const Chain, total_rows: usize, emit_from: usize, emit_count: usize, write_taps: bool, kv_only_final_layer: bool) !void {
     const ops = e.nv.ops orelse return error.BuiltWithoutKernels;
     const nw = &(e.w.nvfp4 orelse return error.UnsupportedDtype);
     if (!e.prompt_pass and total_rows > e.nv.rows) return error.BadWindow;
@@ -126,6 +127,7 @@ pub fn run(e: *Engine, chains: []const Chain, total_rows: usize, emit_from: usiz
         const ring_win = e.kv.ringWindowForLayer(li);
         const is_full = cfg.isFull(li);
         const theta = if (is_full) 0.0 else cfg.layer_theta[li];
+        const is_last = li + 1 == nw.layers.len;
         var off: u64 = 0;
         for (chains) |c| {
             const c_rows: u32 = @intCast(c.tokens.len);
@@ -134,6 +136,16 @@ pub fn run(e: *Engine, chains: []const Chain, total_rows: usize, emit_from: usiz
             const q_ptr = e.sc.q + off * q_row;
             const p_ptr = e.sc.positions + off * @sizeOf(i64);
             try e.ops.launchRopeKvWrite(e.s, c_rows, q_ptr, e.sc.k + off * kv_row, e.sc.v + off * kv_row, k_cache, v_cache, p_ptr, @intCast(cfg.heads), @intCast(cfg.kv_heads), @intCast(cfg.head_dim), kv_slots, ring_win, theta, qk_scale, rms_eps, dt);
+            off += c_rows;
+        }
+        if (is_last and kv_only_final_layer) break;
+        off = 0;
+        for (chains) |c| {
+            const c_rows: u32 = @intCast(c.tokens.len);
+            const k_cache = e.kv.kPtr(c.slot, li);
+            const v_cache = e.kv.vPtr(c.slot, li);
+            const q_ptr = e.sc.q + off * q_row;
+            const p_ptr = e.sc.positions + off * @sizeOf(i64);
             try e.launchAttention(c_rows, q_ptr, k_cache, v_cache, e.sc.gate + off * q_row, e.sc.attn_out + off * q_row, p_ptr, kv_slots, ring_win, is_full);
             off += c_rows;
         }
@@ -147,7 +159,6 @@ pub fn run(e: *Engine, chains: []const Chain, total_rows: usize, emit_from: usiz
         const gu = [_]Proj{ ly.mlp_gate_proj, ly.mlp_up_proj };
         try projMany(e, ops, &gu, e.sc.normed, &.{ e.sc.mlp_gate, e.sc.mlp_up }, rows);
         try e.ops.launchSwiglu(e.s, e.sc.mlp_gate, e.sc.mlp_up, e.sc.mlp_act, @as(u64, total_rows) * inter, dt);
-        const is_last = li + 1 == nw.layers.len;
         const next_w = if (is_last) nw.final_norm else nw.layers[li + 1].input_layernorm;
         if (e.q4_ops) |q4_ops| {
             const cv_ptr: u64 = if (e.cvec) |cv| cv.dirPtr(li) else 0;
